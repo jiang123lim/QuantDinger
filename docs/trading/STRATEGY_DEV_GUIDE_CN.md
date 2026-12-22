@@ -537,9 +537,11 @@ fundamentals = get_fundamentals(
 
 常用公开别名还包括 <code>REVENUE_GROWTH</code>、<code>DEBT_TO_EQUITY</code> 和 <code>FREE_CASH_FLOW</code>。只使用平台真实支持、按时点可见的字段，不要发明字段或读取未来财报。
 
-美股与港股股票池支持持久化当前快照和历史季度财报导入。交易所路由股票（如 <code>Crypto:00700/HKD@gate:spot</code>）会通过底层 <code>HKStock:00700</code> 身份读取时点基本面，同时保留准确的 Gate 产品身份用于实盘下单。
+美股、港股与 A 股（<code>CNStock</code>）股票池都支持持久化当前快照和历史季度财报导入。A 股历史来自东财按报告期报表：每个报告期在其公告日次日才可见，利润与现金流保持披露的累计口径，TTM 净利润由相邻报告期差分得到。<code>pe_ratio</code> 与 <code>pb_ratio</code> 同时注册为估值因子，<code>factor("pe_ratio", symbol)</code> 读取的是同一份时点观测，无需 <code>get_fundamentals</code>。交易所路由股票（如 <code>Crypto:00700/HKD@gate:spot</code>）会通过底层 <code>HKStock:00700</code> 身份读取时点基本面，同时保留准确的 Gate 产品身份用于实盘下单。
 
 多标的 <code>factor</code>/<code>indicator</code> 调用必须传 symbol；只有单标的数据门户可以省略 symbol。
+
+声明了基本面依赖的回测，遇到从未同步过的标的时不再直接失败：运行会按需拉取缺失的时点历史（仅美股、港股与 A 股，快照重放时永不联网），重新注入后继续执行。只补拉完全没有快照的标的，单次运行最多 <code>STRATEGY_V2_FUNDAMENTAL_AUTOFILL_MAX_SYMBOLS</code>（默认 20）只、总时限 <code>STRATEGY_V2_FUNDAMENTAL_AUTOFILL_TIMEOUT_SEC</code>（默认 240 秒）；设置 <code>STRATEGY_V2_FUNDAMENTAL_AUTOFILL=0</code> 可关闭。抓取失败绝不会让回测失败，结果记录在 <code>diagnostics.fundamentalAutofill</code>。
 
 ---
 

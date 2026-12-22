@@ -58,6 +58,20 @@ from .storage import StrategyBacktestRepository, compact_backtest_result
 logger = get_logger(__name__)
 
 
+FUNDAMENTAL_AUTOFILL_MARKETS = frozenset({"USStock", "HKStock", "CNStock"})
+
+
+def _env_flag(name: str, default: str) -> bool:
+    return str(os.getenv(name, default)).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_number(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def strategy_universe_symbol_limit(frequency: str) -> int:
     standard_limit = max(
         1,
@@ -746,16 +760,32 @@ class StrategyV2BacktestService:
         custom_fundamental_fields = custom_required_fields - {
             "open", "high", "low", "close", "volume", "amount"
         }
+        fundamental_autofill: dict[str, Any] | None = None
         if manifest.fundamental_dependencies or custom_fundamental_fields:
             enricher = self.fundamental_enricher or get_fundamental_data_service().enrich_panel
             frames = enricher(frames, candidates)
             frequency_frames[frequency] = frames
+            required = {
+                _normalize_field(item)
+                for item in manifest.fundamental_dependencies
+            } | {_normalize_field(item) for item in custom_fundamental_fields}
+            fundamental_gaps = fundamental_shortfalls(frames, required)
+            if fundamental_gaps:
+                try:
+                    fundamental_autofill = self._autofill_fundamentals(fundamental_gaps, candidates)
+                except Exception as exc:  # a data fetch must never break a backtest
+                    logger.warning("fundamental autofill failed: %s", exc)
+                    fundamental_autofill = {
+                        "attempted": 0,
+                        "fetched": [],
+                        "failed": [],
+                        "skipped": f"error:{type(exc).__name__}",
+                    }
+                if fundamental_autofill.get("fetched"):
+                    frames = enricher(frames, candidates)
+                    frequency_frames[frequency] = frames
+                    fundamental_gaps = fundamental_shortfalls(frames, required)
             if manifest.universe.kind == "dynamic":
-                required = {
-                    _normalize_field(item)
-                    for item in manifest.fundamental_dependencies
-                } | {_normalize_field(item) for item in custom_fundamental_fields}
-                fundamental_gaps = fundamental_shortfalls(frames, required)
                 if fundamental_gaps:
                     excluded_fields: dict[str, set[str]] = {}
                     for item in fundamental_gaps:
@@ -972,6 +1002,8 @@ class StrategyV2BacktestService:
             "universeId": universe_id,
             "sourceControlled": True,
         }
+        if fundamental_autofill:
+            result["diagnostics"]["fundamentalAutofill"] = fundamental_autofill
         result["executionAssumptions"] = {
             "equityModel": "cash_equity_v1" if any("equity_model" in frame for frame in frames.values()) else None,
             "equityPriceBasis": "raw_execution_point_in_time_adjusted_signals",
@@ -1213,6 +1245,76 @@ class StrategyV2BacktestService:
                 if key in complete_symbols
             }
         return bundles, skipped
+
+    def _autofill_fundamentals(
+        self,
+        gaps: list[dict[str, Any]],
+        candidates: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Fetch point-in-time fundamentals for the symbols a run is missing.
+
+        Only provider-backed runs may reach the network, only markets with a
+        history importer are eligible, and both the symbol count and the wall
+        clock are capped so a backtest can never become a market-wide sync.
+        Symbols that already have snapshots are left alone on purpose: the audit
+        trigger publishes an update as a revision that becomes visible only the
+        day after the sync, so a refresh cannot help the current window.
+        """
+        if self.data_kind != "market" or not _env_flag("STRATEGY_V2_FUNDAMENTAL_AUTOFILL", "1"):
+            return {"attempted": 0, "fetched": [], "failed": [], "skipped": "disabled"}
+        limit = max(0, int(_env_number("STRATEGY_V2_FUNDAMENTAL_AUTOFILL_MAX_SYMBOLS", 20)))
+        budget = max(0.0, _env_number("STRATEGY_V2_FUNDAMENTAL_AUTOFILL_TIMEOUT_SEC", 240))
+        keys = sorted({str(item.get("symbol") or "") for item in gaps if item.get("symbol")})
+        if len(keys) > limit:
+            return {
+                "attempted": 0,
+                "fetched": [],
+                "failed": [],
+                "skipped": f"symbolLimit:{len(keys)}>{limit}",
+            }
+        members = {str(item.get("key") or ""): item for item in candidates}
+        service = get_fundamental_data_service()
+        started = perf_counter()
+        fetched: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        for key in keys:
+            member = members.get(key) or {}
+            market = str(member.get("underlying_market") or member.get("market") or "")
+            symbol = str(member.get("underlying_symbol") or member.get("symbol") or "")
+            if market not in FUNDAMENTAL_AUTOFILL_MARKETS or not symbol:
+                failed.append({"symbol": key, "reason": "unsupportedMarket"})
+                continue
+            if perf_counter() - started > budget:
+                failed.append({"symbol": key, "reason": "timeout"})
+                break
+            try:
+                from app.services.fundamental_sync import query
+
+                stored = query(
+                    "SELECT 1 AS hit FROM qd_fundamental_snapshots WHERE market=%s "
+                    "AND qd_equity_symbol(market,symbol)=qd_equity_symbol(market,%s) LIMIT 1",
+                    (market, symbol),
+                )
+            except Exception as exc:
+                # Without a coverage answer a refresh could publish a revision that
+                # only becomes visible tomorrow, so never guess: skip the symbol.
+                failed.append({"symbol": key, "reason": f"coverageCheckFailed:{type(exc).__name__}"})
+                continue
+            if stored:
+                failed.append({"symbol": key, "reason": "existingSnapshotsIncomplete"})
+                continue
+            try:
+                result = service.sync_history(market=market, symbol=symbol)
+            except Exception as exc:
+                failed.append({"symbol": key, "reason": f"{type(exc).__name__}: {exc}"[:160]})
+                continue
+            fetched.append({"symbol": key, "observations": int(result.get("observations") or 0)})
+        return {
+            "attempted": len(keys),
+            "fetched": fetched,
+            "failed": failed,
+            "seconds": round(perf_counter() - started, 2),
+        }
 
     @staticmethod
     def validate_fundamental_dependencies(frames: dict[str, pd.DataFrame], manifest: StrategyManifest) -> None:

@@ -765,6 +765,160 @@ def fetch_cn_financial_statements(tencent_code: str) -> Dict[str, Any]:
     return statements if statements else {}
 
 
+# ---------------------------------------------------------------------------
+# A-share report history (point-in-time) via AkShare (Eastmoney)
+# ---------------------------------------------------------------------------
+
+def _report_date_index(frame) -> Dict[str, Any]:
+    """Index an Eastmoney by-report frame by its report date (YYYY-MM-DD)."""
+    if frame is None or getattr(frame, "empty", True) or "报告日期" not in frame.columns:
+        return {}
+    indexed: Dict[str, Any] = {}
+    for _, row in frame.iterrows():
+        key = str(row.get("报告日期") or "")[:10]
+        if len(key) == 10 and key not in indexed:
+            indexed[key] = row
+    return indexed
+
+
+def _row_value(row, *names: str) -> Optional[float]:
+    if row is None:
+        return None
+    for name in names:
+        try:
+            value = row.get(name)
+        except Exception:
+            value = None
+        number = _float_clean(value)
+        if number is not None:
+            return number
+    return None
+
+
+def _row_date(row, *names: str) -> Optional[str]:
+    if row is None:
+        return None
+    for name in names:
+        try:
+            value = row.get(name)
+        except Exception:
+            value = None
+        text = str(value or "")[:10]
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            return text
+    return None
+
+
+def fetch_cn_financial_history(tencent_code: str) -> list:
+    """Every reported A-share period with its disclosure date.
+
+    Eastmoney's by-report statements already return the full period history; the
+    current-snapshot path only reads the newest row. Income and cash-flow values
+    stay on the reported cumulative (year-to-date) basis, so callers must never
+    treat them as single quarters.
+    """
+    try:
+        import akshare as ak  # type: ignore
+    except ImportError:
+        logger.warning("akshare not installed, A-share financial history unavailable")
+        return []
+
+    frames: Dict[str, Dict[str, Any]] = {}
+    with _bypass_proxy():
+        for key, fetch in (
+            ("income", ak.stock_profit_sheet_by_report_em),
+            ("balance", ak.stock_balance_sheet_by_report_em),
+            ("cash_flow", ak.stock_cash_flow_sheet_by_report_em),
+        ):
+            try:
+                frames[key] = _report_date_index(_cn_statement_frame(fetch, tencent_code))
+            except Exception as exc:
+                logger.debug("A-share %s history failed %s: %s", key, tencent_code, exc)
+                frames[key] = {}
+
+    periods = sorted(set(frames["income"]) | set(frames["balance"]) | set(frames["cash_flow"]))
+    rows = []
+    for period in periods:
+        income = frames["income"].get(period)
+        balance = frames["balance"].get(period)
+        cash_flow = frames["cash_flow"].get(period)
+        source = income if income is not None else (balance if balance is not None else cash_flow)
+        rows.append({
+            "period_end": period,
+            "notice_date": _row_date(source, "NOTICE_DATE", "公告日期"),
+            "update_date": _row_date(source, "UPDATE_DATE", "更新日期"),
+            "revenue": _row_value(income, "营业总收入"),
+            "operating_income": _row_value(income, "营业利润"),
+            "net_income": _row_value(income, "净利润"),
+            "total_assets": _row_value(balance, "资产总计"),
+            "total_liabilities": _row_value(balance, "负债合计"),
+            "shareholder_equity": _row_value(balance, "股东权益合计", "所有者权益合计"),
+            "current_assets": _row_value(balance, "流动资产合计"),
+            "current_liabilities": _row_value(balance, "流动负债合计"),
+            # A-share par value is 1 CNY per share, so share capital equals the share count.
+            "shares_outstanding": _row_value(balance, "SHARE_CAPITAL", "实收资本(或股本)", "股本"),
+            "short_loan": _row_value(balance, "SHORT_LOAN", "短期借款"),
+            "long_loan": _row_value(balance, "LONG_LOAN", "长期借款"),
+            "bond_payable": _row_value(balance, "BOND_PAYABLE", "应付债券"),
+            "operating_cash_flow": _row_value(cash_flow, "经营活动产生的现金流量净额"),
+            "capital_expenditure": _row_value(cash_flow, "购建固定资产、无形资产和其他长期资产支付的现金"),
+        })
+    return rows
+
+
+def fetch_cn_close_history(tencent_code: str, start: str, end: str) -> Dict[str, float]:
+    """Unadjusted A-share daily closes keyed by trading date (YYYY-MM-DD).
+
+    Eastmoney is tried first, then Tencent and Sina, mirroring the raw-history
+    tiers used by the backtest loader. An upstream outage must not silently drop
+    market cap and the valuation ratios derived from it.
+    """
+    try:
+        import akshare as ak  # type: ignore
+    except ImportError:
+        logger.warning("akshare not installed, A-share price history unavailable")
+        return {}
+
+    symbol = ak_a_code_from_tencent(tencent_code)
+    prefixed = _eastmoney_a_em_symbol(tencent_code).lower()
+    begin, finish = str(start).replace("-", ""), str(end).replace("-", "")
+    sources = (
+        lambda: (
+            ak.stock_zh_a_hist(symbol=symbol, period="daily", start_date=begin, end_date=finish, adjust=""),
+            "日期",
+            "收盘",
+        ),
+        lambda: (
+            ak.stock_zh_a_hist_tx(symbol=prefixed, start_date=begin, end_date=finish, adjust=""),
+            "date",
+            "close",
+        ),
+        lambda: (
+            ak.stock_zh_a_daily(symbol=prefixed, start_date=begin, end_date=finish, adjust=""),
+            "date",
+            "close",
+        ),
+    )
+    for load in sources:
+        try:
+            with _bypass_proxy():
+                frame, date_column, close_column = load()
+        except Exception as exc:
+            logger.debug("A-share close history source failed %s: %s", symbol, exc)
+            continue
+        if frame is None or getattr(frame, "empty", True):
+            continue
+        closes: Dict[str, float] = {}
+        for _, row in frame.iterrows():
+            day = str(row.get(date_column) or "")[:10]
+            value = _float_clean(row.get(close_column))
+            if len(day) == 10 and value is not None:
+                closes[day] = value
+        if closes:
+            return closes
+    return {}
+
+
 def fetch_hk_financial_indicators(tencent_code: str) -> Dict[str, Any]:
     """
     Fetch growth & debt metrics for HK stocks from Eastmoney financial indicators.

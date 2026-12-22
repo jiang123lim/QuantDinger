@@ -66,7 +66,7 @@ def start_job(user_id, universe_id=None, mode='history', fields=None, retry_job=
         members = [item for item in members if (item['market'], item['symbol']) in identities]
         if not members:
             raise ValueError('fundamentalSync.invalidRetry')
-    if mode not in {'history', 'current'} or (mode == 'history' and (market == 'CNStock' or any(m['market'] not in {'USStock', 'HKStock'} for m in members))):
+    if mode not in {'history', 'current'} or (mode == 'history' and any(m['market'] not in {'USStock', 'HKStock', 'CNStock'} for m in members)):
         raise ValueError('fundamentalSync.unsupportedMode')
     skipped = 0
     policy = 'retry' if retry_job else 'incremental' if incremental else 'full'
@@ -112,7 +112,7 @@ def next_update(market=None):
 def set_schedule(user_id, universe_id, enabled, mode='history', fields=None, *, market=None, include_new=False):
     members = scope_members(user_id, universe_id, market)
     scope_column, scope_value = ('scope_market', market) if market else ('universe_id', universe_id)
-    if mode not in {'history', 'current'} or (mode == 'history' and (market == 'CNStock' or any(m['market'] not in {'USStock', 'HKStock'} for m in members))):
+    if mode not in {'history', 'current'} or (mode == 'history' and any(m['market'] not in {'USStock', 'HKStock', 'CNStock'} for m in members)):
         raise ValueError('fundamentalSync.unsupportedMode')
     if not isinstance(enabled, bool) or not isinstance(include_new,bool):
         raise ValueError('fundamentalSync.invalidSchedule')
@@ -163,7 +163,10 @@ def run_one():
     try:
         service = get_fundamental_data_service()
         method = service.sync_history if job['mode'] == 'history' else service.sync_current
-        market_read('yfinance' if job['mode'] == 'history' else row['market'], 'fundamental_sync',
+        provider = row['market']
+        if job['mode'] == 'history':
+            provider = 'akshare' if row['market'] == 'CNStock' else 'yfinance'
+        market_read(provider, 'fundamental_sync',
                     lambda: method(market=row['market'], symbol=row['symbol']))
     except Exception as exc:
         logger.exception('Fundamental sync failed job=%s market=%s symbol=%s', row['job_id'], row['market'], row['symbol'])
@@ -204,7 +207,8 @@ def market_status(user_id, market, fields=None, as_of=None, mode=None, page=1, p
     members = scope_members(user_id, market=market)
     fields = fields_for(fields)
     day = date.fromisoformat(str(as_of)) if as_of else date.today()
-    rows = member_coverage(members, fields, day, source='yfinance_quarterly' if mode == 'history' else None)
+    history_source = 'akshare_em_quarterly' if market == 'CNStock' else 'yfinance_quarterly'
+    rows = member_coverage(members, fields, day, source=history_source if mode == 'history' else None)
     counts = {state: sum(r['state'] == state for r in rows) for state in ('ready', 'partial', 'stale', 'no_data')}
     missing_fields = Counter(field for row in rows if row['state'] == 'partial' for field in row['missing'])
     selected = [r for r in rows if not only_missing or not r['ready']]

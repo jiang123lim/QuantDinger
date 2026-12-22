@@ -483,7 +483,11 @@ class FundamentalDataService:
     def sync_history(self, *, market: str, symbol: str) -> dict[str, Any]:
         normalized_market = str(market or "").strip()
         normalized_symbol = str(symbol or "").strip().upper()
-        if normalized_market not in {"USStock", "HKStock"} or not normalized_symbol:
+        if not normalized_symbol:
+            raise ValueError("factor.fundamentalHistoryMarketUnsupported")
+        if normalized_market == "CNStock":
+            return self._sync_history_cn(normalized_symbol)
+        if normalized_market not in {"USStock", "HKStock"}:
             raise ValueError("factor.fundamentalHistoryMarketUnsupported")
 
         import yfinance as yf
@@ -634,6 +638,170 @@ class FundamentalDataService:
             "firstAvailableAt": min(stored_dates).isoformat(),
             "lastAvailableAt": max(stored_dates).isoformat(),
         }
+
+    def _sync_history_cn(self, symbol: str) -> dict[str, Any]:
+        """Point-in-time A-share history from Eastmoney's by-report statements.
+
+        Reported income and cash flow are cumulative year-to-date, so single
+        quarters are derived by differencing consecutive periods of the same
+        fiscal year before a trailing-twelve-month income is computed.
+        """
+        from app.data_sources.cn_hk_fundamentals import fetch_cn_close_history, fetch_cn_financial_history
+        from app.data_sources.tencent import normalize_cn_code
+
+        tencent_code = normalize_cn_code(symbol)
+        rows = fetch_cn_financial_history(tencent_code)
+        if not rows:
+            raise ValueError("factor.fundamentalDataUnavailable")
+
+        today = date.today()
+        periods = [pd.Timestamp(row["period_end"]).date() for row in rows]
+        quarters: list[float | None] = []
+        for index, row in enumerate(rows):
+            value = row.get("net_income")
+            if value is None:
+                quarters.append(None)
+            elif index and periods[index - 1].year == periods[index].year:
+                previous = rows[index - 1].get("net_income")
+                quarters.append(value - previous if previous is not None else None)
+            else:
+                # The first report of a fiscal year already covers one quarter.
+                quarters.append(value if periods[index].month == 3 else None)
+
+        notice_dates = [row["notice_date"] for row in rows if row.get("notice_date")]
+        closes = fetch_cn_close_history(tencent_code, min(notice_dates), today.isoformat()) if notice_dates else {}
+
+        stored = 0
+        stored_dates: list[date] = []
+        for index, row in enumerate(rows):
+            period = periods[index]
+            notice = row.get("notice_date")
+            if notice:
+                candidate = pd.Timestamp(notice).date() + timedelta(days=1)
+                # A period is never visible before its own disclosure.
+                available_at, availability_source = (
+                    (candidate, "reported_notice_date") if candidate <= today else (today, "observed_at_sync")
+                )
+            else:
+                conservative = period + timedelta(days=91)
+                available_at, availability_source = (
+                    (conservative, "conservative_91_day_lag") if conservative <= today else (today, "observed_at_sync")
+                )
+
+            window = list(range(max(0, index - 3), index + 1))
+            contiguous = len(window) == 4 and all(
+                60 <= (periods[right] - periods[left]).days <= 120
+                for left, right in zip(window, window[1:])
+            )
+            values = [quarters[position] for position in window]
+            net_income_ttm = sum(values) if contiguous and all(item is not None for item in values) else None
+
+            revenue = row.get("revenue")
+            previous_revenue = rows[index - 4].get("revenue") if index >= 4 else None
+            revenue_growth = (
+                revenue / previous_revenue - 1.0
+                if revenue is not None and previous_revenue not in (None, 0.0)
+                and index >= 4 and 330 <= (period - periods[index - 4]).days <= 400
+                else None
+            )
+
+            equity = row.get("shareholder_equity")
+            shares = row.get("shares_outstanding")
+            debt_parts = [row.get(name) for name in ("short_loan", "long_loan", "bond_payable")]
+            debt = sum(part for part in debt_parts if part is not None) if any(part is not None for part in debt_parts) else None
+            close = _cn_close_as_of(closes, available_at)
+            market_cap = close * shares if close is not None and shares is not None else None
+            operating_cash_flow = row.get("operating_cash_flow")
+            capital_expenditure = row.get("capital_expenditure")
+            free_cash_flow = (
+                operating_cash_flow - abs(capital_expenditure)
+                if operating_cash_flow is not None and capital_expenditure is not None
+                else None
+            )
+            payload = {
+                "market": "CNStock",
+                "symbol": symbol,
+                "period_end": period,
+                "available_at": available_at,
+                "frequency": "quarterly",
+                "currency": "CNY",
+                "revenue": revenue,
+                "net_income": row.get("net_income"),
+                "net_income_ttm": net_income_ttm,
+                "revenue_growth": revenue_growth,
+                "book_value": equity / shares if equity is not None and shares not in (None, 0.0) else None,
+                "shareholder_equity": equity,
+                "total_debt": debt,
+                "free_cash_flow": free_cash_flow,
+                "shares_outstanding": shares,
+                "market_cap": market_cap,
+                "pe_ratio": market_cap / net_income_ttm if market_cap is not None and net_income_ttm not in (None, 0.0) else None,
+                "pb_ratio": market_cap / equity if market_cap is not None and equity not in (None, 0.0) else None,
+                "return_on_equity": net_income_ttm / equity if net_income_ttm is not None and equity not in (None, 0.0) else None,
+                "debt_to_equity": debt / equity if debt is not None and equity not in (None, 0.0) else None,
+                "source": "akshare_em_quarterly",
+                "source_version": today.isoformat(),
+                "metadata": {
+                    "pointInTime": True,
+                    "ratioUnit": "fraction",
+                    "availabilitySource": availability_source,
+                    "marketCapMethod": "close_on_or_before_available_at_x_reported_shares",
+                    "sharesSource": "balance_sheet_share_capital",
+                    "incomeBasis": "reported_ytd_total_net_profit",
+                    "debtBasis": "short_loan_plus_long_loan_plus_bond_payable",
+                    "quoteCurrency": "CNY",
+                    "financialCurrency": "CNY",
+                    "currencyConversion": "not_required",
+                    "providerNoticeDate": notice,
+                    "providerUpdateDate": row.get("update_date"),
+                    "providerStatements": {
+                        "currency": "CNY",
+                        "periodEnd": period.isoformat(),
+                        "frequency": "quarterly",
+                        "income_statement": {
+                            "Total Revenue": revenue,
+                            "Operating Income": row.get("operating_income"),
+                            "Net Income": row.get("net_income"),
+                        },
+                        "balance_sheet": {
+                            "Total Assets": row.get("total_assets"),
+                            "Total Liabilities Net Minority Interest": row.get("total_liabilities"),
+                            "Current Assets": row.get("current_assets"),
+                            "Current Liabilities": row.get("current_liabilities"),
+                            "Stockholders Equity": equity,
+                            "Ordinary Shares Number": shares,
+                        },
+                        "cash_flow": {
+                            "Operating Cash Flow": operating_cash_flow,
+                            "Capital Expenditure": capital_expenditure,
+                        },
+                    },
+                },
+            }
+            payload.update(statement_values(payload["metadata"]["providerStatements"], native=True, fx=1.0))
+            if any(_finite_or_none(payload.get(field)) is not None for field in FUNDAMENTAL_FIELDS):
+                self.upsert(payload)
+                stored += 1
+                stored_dates.append(available_at)
+        if not stored:
+            raise ValueError("factor.fundamentalDataUnavailable")
+        return {
+            "market": "CNStock",
+            "symbol": symbol,
+            "providerSymbol": tencent_code,
+            "observations": stored,
+            "firstAvailableAt": min(stored_dates).isoformat(),
+            "lastAvailableAt": max(stored_dates).isoformat(),
+        }
+
+
+def _cn_close_as_of(closes: Mapping[str, float], available_at: date) -> float | None:
+    """Last unadjusted close on or before the disclosure date."""
+    if not closes:
+        return None
+    limit = available_at.isoformat()
+    visible = [day for day in closes if day <= limit]
+    return closes[max(visible)] if visible else None
 
 
 def _statement_observation(frame, period):

@@ -535,9 +535,11 @@ fundamentals = get_fundamentals(
 
 Other public aliases include <code>REVENUE_GROWTH</code>, <code>DEBT_TO_EQUITY</code>, and <code>FREE_CASH_FLOW</code>. Use only real point-in-time fields supported by the platform; do not invent fields or read future reports.
 
-US and Hong Kong equity universes support persisted current snapshots and historical quarterly imports. An exchange-routed stock such as <code>Crypto:00700/HKD@gate:spot</code> reads point-in-time fundamentals from its underlying <code>HKStock:00700</code> identity while retaining the exact Gate product for live orders.
+US, Hong Kong and A-share (<code>CNStock</code>) equity universes support persisted current snapshots and historical quarterly imports. A-share history is imported from Eastmoney by-report statements: a period becomes visible on the day after its disclosure date, income and cash flow stay on the reported cumulative basis, and trailing-twelve-month income is derived by differencing consecutive periods. <code>pe_ratio</code> and <code>pb_ratio</code> are also registered as valuation factors, so <code>factor("pe_ratio", symbol)</code> reads the same point-in-time observation without <code>get_fundamentals</code>. An exchange-routed stock such as <code>Crypto:00700/HKD@gate:spot</code> reads point-in-time fundamentals from its underlying <code>HKStock:00700</code> identity while retaining the exact Gate product for live orders.
 
 Pass a symbol to <code>factor</code>/<code>indicator</code> in a multi-asset strategy. The symbol may be omitted only when the data portal has exactly one instrument.
+
+A backtest that declares a fundamental dependency no longer stops on a symbol that was never synced: the run fetches the missing point-in-time history on demand (US, Hong Kong and A-share markets only, never during snapshot replays), re-enriches and continues. Only symbols without any stored snapshot are fetched, at most <code>STRATEGY_V2_FUNDAMENTAL_AUTOFILL_MAX_SYMBOLS</code> (default 20) per run and within <code>STRATEGY_V2_FUNDAMENTAL_AUTOFILL_TIMEOUT_SEC</code> (default 240); set <code>STRATEGY_V2_FUNDAMENTAL_AUTOFILL=0</code> to disable it. A fetch failure never breaks a run and is reported in <code>diagnostics.fundamentalAutofill</code>.
 
 ---
 
