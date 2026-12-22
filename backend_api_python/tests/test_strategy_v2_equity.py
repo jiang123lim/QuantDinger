@@ -311,7 +311,12 @@ def test_short_raw_history_is_validated_by_actual_pre_start_warmup(monkeypatch, 
     dates = pd.bdate_range("2026-01-09", "2026-10-15", tz="America/New_York" if market == "USStock" else "Asia/Shanghai")
     daily = pd.DataFrame({"Open": 10.0, "High": 10.0, "Low": 10.0, "Close": 10.0,
                           "Volume": 10000.0, "Dividends": 0.0, "Stock Splits": 0.0}, index=dates)
-    monkeypatch.setattr(yfinance, "Ticker", lambda _: SimpleNamespace(history=lambda **kw: daily.copy()))
+    if market == "CNStock":
+        # CN daily bars default to AkShare; feed the same short raw history through that path.
+        monkeypatch.setattr(equity_data, "_fetch_cn_akshare_frame",
+                            lambda *args, **kwargs: restore_raw_history(daily, daily, market))
+    else:
+        monkeypatch.setattr(yfinance, "Ticker", lambda _: SimpleNamespace(history=lambda **kw: daily.copy()))
     monkeypatch.setattr(equity_data, "_market_bar_cutoff", lambda *_: pd.Timestamp("2026-12-05"))
     monkeypatch.setattr(equity_data, "_equity_cache", SimpleNamespace(get=lambda _: None, put=lambda *args: None))
     result = equity_data.load_backtest_frame(market, symbol, "1d", "2025-11-01", "2026-10-15")

@@ -46,8 +46,8 @@ def validate_channel_connection(channel):
     url = urlsplit(base_url)
     if not native_litellm and (url.scheme not in {'https', 'http'} or not url.hostname or url.username or url.password or url.query or url.fragment):
         raise MeteringError('invalid_channel_url')
-    if url.scheme == 'http' and url.hostname not in {'localhost', '127.0.0.1', '::1'}:
-        raise MeteringError('https_required')
+    # Both http and https are accepted for every host. The channel owner owns
+    # the transport risk: plain HTTP sends the API key without encryption.
     return base_url.rstrip('/')
 
 

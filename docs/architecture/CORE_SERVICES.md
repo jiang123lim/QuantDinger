@@ -30,7 +30,7 @@ licensed_v1 = "example_feed:build"
 | `get_tickers(symbols)` (optional) | Return a dict keyed by the requested symbols with ticker dicts as values. Without it the factory queries each symbol separately. |
 | `get_raw_equity_history(symbol, timeframe, start, end)` (optional) | Unadjusted equity backtest history as a pandas DataFrame with a unique ascending datetime index and columns `open`, `high`, `low`, `close`, `volume`, `split_ratio` and `cash_dividend`. Use 1 for no split and 0 for no dividend. |
 
-The inclusive bounds use timezone-naive UTC timestamps. The end is capped at the last closed bar. Label US daily bars at UTC midnight on the trading date. Use historical trade prices and report corporate actions on their effective sessions. Backtests use yfinance when this method is absent. Once implemented, a provider failure, missing action columns or invalid prices fail the read to avoid mixing datasets. Change the registered provider name when changing datasets or adjustment conventions to isolate caches.
+The inclusive bounds use timezone-naive UTC timestamps. The end is capped at the last closed bar. Label US daily bars at UTC midnight on the trading date. Use historical trade prices and report corporate actions on their effective sessions. Backtests use yfinance when this method is absent, except that A-share daily bars read unadjusted prices and implemented corporate actions from AkShare first (Eastmoney, then Tencent, then Sina) and fall back to yfinance. Once implemented, a provider failure, missing action columns or invalid prices fail the read to avoid mixing datasets. Change the registered provider name when changing datasets or adjustment conventions to isolate caches.
 
 ## Scheduling public market reads
 

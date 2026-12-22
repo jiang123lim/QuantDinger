@@ -94,11 +94,23 @@ def test_discovery_can_preview_new_provider_connection(monkeypatch):
     assert calls[0][1]['headers'] == {'x-goog-api-key': 'test-key'}
 
 
-def test_draft_discovery_validates_connection_before_contacting_provider(monkeypatch):
+@pytest.mark.parametrize('base_url', ['', 'provider.test/v1', 'ftp://provider.test/v1',
+                                      'https://user:secret@provider.test/v1', 'https://provider.test/v1?key=secret'])
+def test_draft_discovery_validates_connection_before_contacting_provider(monkeypatch, base_url):
     calls = discovery_fixture(monkeypatch)
     with pytest.raises(MeteringError, match='model_discovery_url_required'):
-        ai_token_admin.discover_models('test', draft={'provider': 'openai', 'base_url': 'http://provider.test/v1'})
+        ai_token_admin.discover_models('test', draft={'provider': 'openai', 'base_url': base_url})
     assert calls == []
+
+
+def test_plain_http_endpoints_are_accepted_for_any_host(monkeypatch):
+    calls = discovery_fixture(monkeypatch)
+    draft = {'provider': 'custom', 'base_url': 'http://192.168.65.254:3425/v1', 'api_key': 'draft-key'}
+    result = ai_token_admin.discover_models('test', draft=draft)
+    assert result['draft'] is True and result['items']
+    assert calls[0][0] == 'http://192.168.65.254:3425/v1/models'
+    assert calls[0][1]['headers'] == {'Authorization': 'Bearer draft-key'}
+    assert ai_token_catalog.validate_channel_connection(draft) == 'http://192.168.65.254:3425/v1'
 
 
 @pytest.mark.parametrize('status,key,code', [

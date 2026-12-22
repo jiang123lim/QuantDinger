@@ -9,13 +9,18 @@ from app.services.market_scheduler import market_scheduler
 from app.services.market_data_service import market_data
 from app.utils.market_cache import CACHE_READS, FETCH_SECONDS, shared_fill
 from app.services.backtest_cache import KlineCache
+from app.utils.logger import get_logger
 
 from .equity import EQUITY_MARKETS, prepare_frame
 from .market_data import (
     load_strategy_frame, _market_bar_cutoff, _covers_equity_window, _lock_for_shared_frame, TIMEFRAME_SECONDS,
 )
 
+logger = get_logger(__name__)
+
 _equity_cache = KlineCache(max_size=256)
+
+CN_MARKETS = {"CNStock", "AStock"}
 
 
 
@@ -96,6 +101,162 @@ def _raw_interval(market, symbol, timeframe):
     return intervals[timeframe]
 
 
+def _number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
+def _cn_akshare_symbols(market, symbol):
+    """Bare 6-digit code for AkShare and the sh/sz/bj prefixed code for Tencent/Sina."""
+    from app.services.market.data_scope import canonical_equity_symbol
+
+    code = canonical_equity_symbol(market, symbol).split(".")[0]
+    if len(code) != 6 or not code.isdigit():
+        raise ValueError(f"strategyV2.equityInstrumentUnsupported:{symbol}")
+    if code.startswith(("6", "9")):
+        return code, "sh" + code
+    if code.startswith(("0", "2", "3")):
+        return code, "sz" + code
+    if code.startswith(("4", "8")):
+        return code, "bj" + code
+    raise ValueError(f"strategyV2.equityInstrumentUnsupported:{symbol}")
+
+
+def _akshare_ohlcv(frame, time_column, columns, volume_column, volume_scale):
+    """Normalize one AkShare upstream to UTC-naive OHLCV with volume in shares."""
+    if frame is None or frame.empty or not {time_column, volume_column, *columns}.issubset(frame.columns):
+        raise ValueError("akshare: empty frame or unexpected columns")
+    result = pd.DataFrame({
+        name: pd.to_numeric(frame[source], errors="coerce")
+        for name, source in zip(("open", "high", "low", "close"), columns)
+    })
+    result["volume"] = pd.to_numeric(frame[volume_column], errors="coerce") * volume_scale
+    index = pd.DatetimeIndex(pd.to_datetime(frame[time_column], errors="raise"))
+    index = index.tz_convert("UTC") if index.tz is not None else index.tz_localize("Asia/Shanghai").tz_convert("UTC")
+    result.index = index.tz_localize(None)
+    result = result.dropna()
+    result = result.loc[~result.index.duplicated(keep="last")].sort_index()
+    if (result.empty or not result.map(math.isfinite).all().all()
+            or (result[["open", "high", "low", "close"]] <= 0).any().any() or (result.volume < 0).any()):
+        raise ValueError("akshare: invalid prices")
+    return result
+
+
+def _akshare_daily_prices(code, prefixed, start, end):
+    """Raw (unadjusted) daily bars. Eastmoney, then Tencent, then Sina."""
+    import akshare as ak
+
+    begin, finish = start.strftime("%Y%m%d"), end.strftime("%Y%m%d")
+    sources = (
+        lambda: _akshare_ohlcv(
+            ak.stock_zh_a_hist(symbol=code, period="daily", start_date=begin, end_date=finish, adjust=""),
+            "日期", ("开盘", "最高", "最低", "收盘"), "成交量", 100.0),
+        lambda: _akshare_ohlcv(
+            ak.stock_zh_a_hist_tx(symbol=prefixed, start_date=begin, end_date=finish, adjust=""),
+            "date", ("open", "high", "low", "close"), "volume", 1.0),
+        lambda: _akshare_ohlcv(
+            ak.stock_zh_a_daily(symbol=prefixed, start_date=begin, end_date=finish, adjust=""),
+            "date", ("open", "high", "low", "close"), "volume", 1.0),
+    )
+    failures = []
+    for load in sources:
+        try:
+            return load()
+        except Exception as exc:  # transport, schema and empty-window errors are upstream-specific
+            failures.append(f"{type(exc).__name__}: {exc}")
+    raise ValueError("akshare: no daily price source succeeded: " + "; ".join(failures)[:300])
+
+
+def _merge_action(actions, day, ratio, cash):
+    if ratio <= 0 or cash < 0:
+        raise ValueError("akshare: invalid corporate action")
+    previous = actions.get(day, (1.0, 0.0))
+    actions[day] = (previous[0] * ratio, previous[1] + cash)
+
+
+def _eastmoney_actions(frame):
+    if not {"方案进度", "除权除息日", "送转股份-送转总比例", "现金分红-现金分红比例"}.issubset(frame.columns):
+        raise ValueError("akshare: unexpected eastmoney action columns")
+    actions = {}
+    for row in frame.to_dict("records"):
+        if str(row.get("方案进度") or "").strip() != "实施分配" or pd.isna(row.get("除权除息日")):
+            continue
+        # Both ratios are per 10 shares: 10派X元 / 10送转Y.
+        _merge_action(actions, pd.Timestamp(row["除权除息日"]).date(),
+                      1.0 + _number(row.get("送转股份-送转总比例")) / 10.0,
+                      _number(row.get("现金分红-现金分红比例")) / 10.0)
+    return actions
+
+
+def _sina_actions(frame):
+    if not {"进度", "除权除息日", "送股", "转增", "派息"}.issubset(frame.columns):
+        raise ValueError("akshare: unexpected sina action columns")
+    actions = {}
+    for row in frame.to_dict("records"):
+        if str(row.get("进度") or "").strip() != "实施" or pd.isna(row.get("除权除息日")):
+            continue
+        # 送股/转增/派息 are all per 10 shares.
+        _merge_action(actions, pd.Timestamp(row["除权除息日"]).date(),
+                      1.0 + (_number(row.get("送股")) + _number(row.get("转增"))) / 10.0,
+                      _number(row.get("派息")) / 10.0)
+    return actions
+
+
+def _akshare_actions(code):
+    """Implemented ex-date actions as {date: (split_ratio, cash_dividend_per_share)}."""
+    import akshare as ak
+
+    sources = (
+        lambda: _eastmoney_actions(ak.stock_fhps_detail_em(symbol=code)),
+        lambda: _sina_actions(ak.stock_history_dividend_detail(symbol=code, indicator="分红")),
+    )
+    failures = []
+    for load in sources:
+        try:
+            return load()
+        except Exception as exc:
+            failures.append(f"{type(exc).__name__}: {exc}")
+    raise ValueError("akshare: no corporate-action source succeeded: " + "; ".join(failures)[:300])
+
+
+def _fetch_cn_akshare_frame(market, symbol, timeframe, start_date, end_date):
+    """Raw A-share daily history with implemented corporate actions from AkShare.
+
+    AkShare returns unadjusted prices, so no split normalization has to be
+    undone and only actions inside the fetched window matter. An unavailable
+    action feed is never treated as "no actions": the caller falls back to
+    Yahoo instead.
+    """
+    code, prefixed = _cn_akshare_symbols(market, symbol)
+    start = pd.Timestamp(start_date)
+    end = pd.Timestamp(end_date)
+    start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
+    end = end.tz_localize("UTC") if end.tzinfo is None else end.tz_convert("UTC")
+    cutoff = _market_bar_cutoff(market, timeframe)
+    result = _akshare_daily_prices(code, prefixed, start - pd.Timedelta(days=5), end + pd.Timedelta(days=1))
+    actions = _akshare_actions(code)
+    result["split_ratio"] = 1.0
+    result["cash_dividend"] = 0.0
+    dates = pd.Index(result.index.tz_localize("UTC").tz_convert("Asia/Shanghai").date)
+    for day, (ratio, cash) in sorted(actions.items()):
+        if day < dates[0] or day > dates[-1]:
+            continue
+        position = int(dates.searchsorted(day))
+        if position >= len(dates) or dates[position] != day:
+            raise ValueError("strategyV2.equityActionUnsupported:action_without_price_bar")
+        result.iloc[position, result.columns.get_loc("split_ratio")] = ratio
+        result.iloc[position, result.columns.get_loc("cash_dividend")] = cash
+    result = result.loc[(result.index >= start.tz_localize(None)) & (result.index <= end.tz_localize(None))]
+    result = result.loc[result.index <= cutoff]
+    if result.empty or not _covers_equity_window(
+            result, result.index.min(), min(end.tz_localize(None), cutoff), TIMEFRAME_SECONDS[timeframe]):
+        raise ValueError(f"strategyV2.equityRawDataUnavailable:{symbol}")
+    return result
+
+
 def _fetch_raw_frame(market, symbol, timeframe, start_date, end_date, **kwargs):
     if market not in EQUITY_MARKETS:
         return load_strategy_frame(market, symbol, timeframe, start_date, end_date, **kwargs)
@@ -150,6 +311,18 @@ def _fetch_raw_frame(market, symbol, timeframe, start_date, end_date, **kwargs):
     if not _covers_equity_window(result, result.index.min(), min(end.tz_localize(None), cutoff), TIMEFRAME_SECONDS[timeframe]):
         raise ValueError(f"strategyV2.equityRawDataUnavailable:{symbol}")
     return result
+
+
+def _fetch_default_raw_frame(market, symbol, timeframe, start_date, end_date, **kwargs):
+    """AkShare first for A-share daily bars; Yahoo stays the source for everything else."""
+    if market in CN_MARKETS and timeframe == "1d":
+        _raw_interval(market, symbol, timeframe)
+        try:
+            return _fetch_cn_akshare_frame(market, symbol, timeframe, start_date, end_date)
+        except Exception as exc:
+            logger.warning("AkShare raw history unavailable for %s %s (%s); falling back to Yahoo",
+                           symbol, timeframe, exc)
+    return _fetch_raw_frame(market, symbol, timeframe, start_date, end_date, **kwargs)
 
 
 def prepare_equity_frame(result, market, symbol):
@@ -212,7 +385,8 @@ def load_raw_frame(market, symbol, timeframe, start_date, end_date, *, refresh=F
     end = min(utc_label(end_date), _market_bar_cutoff(market, timeframe))
     adapter = market_data.resolve(market, "", "", lambda route: None)
     raw_loader = getattr(adapter, "get_raw_equity_history", None)
-    source = market_data.prefix(market) if callable(raw_loader) else "yfinance"
+    source = market_data.prefix(market) if callable(raw_loader) else (
+        "akshare" if market in CN_MARKETS and timeframe == "1d" else "yfinance")
     today = pd.Timestamp.now(tz="UTC").date()
     cache_key = f"raw-equity-v2:{source}:{market}:{symbol}:{timeframe}:{start}:{end}:{today}"
     with _lock_for_shared_frame(cache_key):
@@ -243,7 +417,7 @@ def load_raw_frame(market, symbol, timeframe, start_date, end_date, *, refresh=F
                 else:
                     result = validate_frame(market_scheduler.read(
                         market, "raw_equity", cache_key,
-                        lambda: _fetch_raw_frame(market, symbol, timeframe, start_date, end_date, **kwargs),
+                        lambda: _fetch_default_raw_frame(market, symbol, timeframe, start_date, end_date, **kwargs),
                     ))
             _equity_cache.put(cache_key, result, timeframe)
             return result

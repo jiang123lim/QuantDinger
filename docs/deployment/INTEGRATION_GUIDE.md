@@ -40,7 +40,7 @@ Public sources may be delayed, incomplete, or license restricted. Production dec
 Settings → AI / LLM selects the provider, model, API key, and advanced parameters. Depending on the build, the UI may offer OpenAI, Google, DeepSeek, Grok, AtlasCloud, and custom OpenAI-compatible services.
 
 - Select the provider before entering its credential and model name.
-- Use a trusted HTTPS endpoint for custom services and verify the compatible API path.
+- Custom services may use HTTPS or plain HTTP; verify the compatible API path. Plain HTTP sends the API key unencrypted, so keep it to trusted local or private links.
 - Set bounded timeouts, retries, concurrency, and daily budget.
 - Do not send unredacted account data, secrets, personal data, or restricted market data to a third-party model.
 - Run a minimal research job to verify text, structured fields, error handling, and cost accounting.
